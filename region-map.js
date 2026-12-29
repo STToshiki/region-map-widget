@@ -303,6 +303,10 @@
         }
         .rm-sheet.open { transform: translateX(0); }
       }
+      .rm-sheet h2 {padding-right:30px}
+      .rm-desc,.rm-meta {white-space:pre-line}
+      .rm-choice {display:block;width:100%;font:inherit;font-size:14px;text-align:left;background:white;color:inherit;border:0;border-bottom:1px solid var(--rm-border);padding:13px 0;cursor:pointer}
+      .rm-choice:hover {color:#a84018}
     </style>
     <div class="rm-root">
       <div class="rm-map"></div>
@@ -310,7 +314,7 @@
         <div class="rm-row rm-areas"></div>
         <div class="rm-row">
           <input class="rm-search" type="search" />
-          <button class="rm-lang-btn" type="button"></button>
+          <button class="rm-chip rm-list" type="button">一覧</button><button class="rm-lang-btn" type="button"></button>
         </div>
         <div class="rm-row rm-genres"></div>
       </div>
@@ -354,6 +358,7 @@
         toast: this._shadow.querySelector('.rm-empty-toast'),
       };
 
+      this._shadow.querySelector('.rm-list').onclick = () => this._showList(this._shops.filter(s => this._matchesFilters(s)));
       this._els.search.addEventListener('input', (e) => {
         this._searchTerm = e.target.value.trim().toLowerCase();
         this._applyFilters();
@@ -439,7 +444,10 @@
     attributeChangedCallback(name, oldVal, newVal) {
       if (oldVal === newVal) return;
       this._readAttribute(name);
-      if (name === 'data-shops') this._applyFilters();
+      if (name === 'data-shops') {
+        this._applyFilters();
+        if (this._mapReady) this._flyToArea(this._activeArea,true);
+      }
       if (name === 'data-areas') this._renderAreaTabs();
       if (name === 'lang') this._applyLanguage();
       if (name === 'map-style' && this._mapReady) this._applyStyle();
@@ -458,7 +466,7 @@
           this._areas = [{ id: 'all', nameJa: '全エリア', nameEn: 'All Areas' }, ...parsed];
           this._renderAreaTabs();
         } else if (name === 'data-shops') {
-          this._shops = JSON.parse(val);
+          this._shops = JSON.parse(val).map(s => ({...s,genres:(s.genres || []).flatMap(g => g.split(/[;,]/).map(v => v.trim()))}));
         } else if (name === 'lang') {
           this._lang = val === 'en' ? 'en' : 'ja';
         }
@@ -577,23 +585,11 @@
       if (!this._map) return;
       const area = this._areas.find((a) => a.id === areaId);
       if (!area) return;
-      if (areaId === 'all') {
-        if (this._shops.length === 0) return;
-        const lngs = this._shops.map((s) => s.lng);
-        const lats = this._shops.map((s) => s.lat);
-        const bounds = [
-          [Math.min(...lngs), Math.min(...lats)],
-          [Math.max(...lngs), Math.max(...lats)],
-        ];
-        this._map.fitBounds(bounds, { padding: 60, duration: immediate ? 0 : 1000, maxZoom: 15 });
-      } else if (area.center) {
-        this._map.flyTo({
-          center: area.center,
-          zoom: area.zoom || 15,
-          duration: immediate ? 0 : 1200,
-          essential: true,
-        });
-      }
+      const shops = this._shops.filter(s => areaId === 'all' || s.area === areaId);
+      if (!shops.length) return;
+      const bounds = new window.maplibregl.LngLatBounds();
+      shops.forEach(s => bounds.extend([s.lng,s.lat]));
+      this._map.fitBounds(bounds, {padding:{top:175,bottom:45,left:40,right:40},duration:immediate?0:750,maxZoom:15});
     }
 
     // ---- UI: Genre chips ----
@@ -648,13 +644,36 @@
       if (!this._mapReady) return;
       this._renderGenreChips();
       this._syncMarkers();
-      const visibleCount = this._shops.filter((s) => this._matchesFilters(s)).length;
+      const visible = this._shops.filter((s) => this._matchesFilters(s));
+      const visibleCount = visible.length;
+      this._shadow.querySelector('.rm-list').textContent = (this._lang === 'en' ? 'List ' : '一覧 ') + visibleCount;
+      this._closeDetail();
       if (visibleCount === 0 && this._shops.length > 0) {
         this._els.toast.textContent = this._t('noResults');
         this._els.toast.classList.add('show');
       } else {
         this._els.toast.classList.remove('show');
       }
+    }
+
+    _showList(items) {
+      const body = this._els.sheetBody;
+      const title = document.createElement('h2');
+      title.textContent = this._lang === 'en' ? 'Places (' + items.length + ')' : '店舗一覧（' + items.length + '件）';
+      body.replaceChildren(title);
+      for (const s of items) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'rm-choice';
+        btn.textContent = this._lang === 'en' && s.nameEn ? s.nameEn : s.name;
+        btn.onclick = () => {
+          this._map.easeTo({center:[s.lng,s.lat],zoom:16,duration:500,offset:this.clientWidth>=768?[-160,0]:[0,-45]});
+          this._openDetail(s);
+        };
+        body.appendChild(btn);
+      }
+      this._els.sheet.scrollTop = 0;
+      this._els.sheet.classList.add('open');
     }
 
     _syncMarkers() {
@@ -674,7 +693,10 @@
           }
           el.addEventListener('click', (ev) => {
             ev.stopPropagation();
-            this._openDetail(shop);
+            const here = entry.shop;
+            const group = this._shops.filter(s => s.lat === here.lat && s.lng === here.lng && this._matchesFilters(s));
+            if (group.length > 1) this._showList(group);
+            else this._openDetail(here);
           });
           const marker = new window.maplibregl.Marker({ element: el, anchor: 'bottom' })
             .setLngLat([shop.lng, shop.lat])
@@ -707,6 +729,7 @@
         if (s && s.url) links.push(`<a href="${s.url}" target="_blank" rel="noopener">${s.label || this._t('website')}</a>`);
       });
 
+      this._els.sheet.scrollTop = 0;
       this._els.sheetBody.innerHTML = `
         ${shop.photo ? `<img class="rm-photo" src="${shop.photo}" alt="${name}">` : ''}
         <h2>${name}</h2>
