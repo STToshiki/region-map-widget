@@ -371,74 +371,62 @@
 
     connectedCallback() {
       this._readAttributes();
-      this._fixWixParentWidth();
-      this._fixWixParentHeight();
+      this._fitSection();
+      if (this._map) {
+        this._observeResize();
+        this._map.resize();
+        return;
+      }
+      if (this._loading) return;
+      this._loading = true;
       loadLibs()
-        .then(() => this._initMap())
-        .catch((err) => console.error('[region-map]', err));
+        .then(() => { if (this.isConnected) this._initMap(); })
+        .catch((err) => console.error('[region-map]', err))
+        .finally(() => { this._loading = false; });
     }
 
-    // Wix Studio の「要素を自動的にドッキング」機能が、レスポンシブ計算の際に
-    // この要素の直接の親 div へ余分な margin-right を残してしまうことがあり、
-    // その結果マップの右側に余白ができてしまう。Wixの内部DOM構造は非公開/変更
-    // され得るため、Velo側からは修正できない。Custom Element自身の
-    // connectedCallback は通常のブラウザコンテキストで実行されるため、ここで
-    // 直接の親要素の margin-right だけを都度リセットする。
-    // また、セクションの「Max Width」設定（例: 1600px）により、それより広い
-    // 画面では左右に均等な余白ができてしまうため、closest('section') までの
-    // 祖先すべての max-width も解除し、画面幅いっぱいに広げる。
-    _fixWixParentWidth() {
-      const applyFix = () => {
-        const parent = this.parentElement;
-        if (parent && parent.style) {
-          parent.style.setProperty('margin-right', '0px', 'important');
-        }
-        const section = this.closest('section');
-        if (section) {
-          let node = this.parentElement;
-          while (node && node !== section) {
-            node.style.setProperty('max-width', 'none', 'important');
-            node.style.setProperty('width', '100%', 'important');
-            node.style.setProperty('margin-left', '0px', 'important');
-            node.style.setProperty('margin-right', '0px', 'important');
-            node = node.parentElement;
-          }
-          section.style.setProperty('max-width', 'none', 'important');
-          section.style.setProperty('margin-left', '0px', 'important');
-          section.style.setProperty('margin-right', '0px', 'important');
-        }
-      };
-      applyFix();
-      setTimeout(applyFix, 300);
-      setTimeout(applyFix, 1200);
-      window.addEventListener('resize', applyFix);
+    disconnectedCallback() {
+      this._resizeObserver?.disconnect();
+      this._layoutObserver?.disconnect();
     }
 
-    // Wixエディタ側で、このセクションの高さが固定px値（エディタ上での見た目
-    // の高さ）で保存されてしまうことがあり、実際の画面の高さより小さいと
-    // 地図の下に余白ができてしまう。この要素を包む <section> を見つけ、
-    // その上端から画面下端までの高さに動的に合わせることで、画面いっぱいに
-    // 地図を表示する。間にある固定高さの中間div（Wixが自動生成するラッパー）
-    // も height:100% に揃えないと、section だけ広げても反映されないため、
-    // section に到達するまでの祖先要素すべてを対象にする。
-    _fixWixParentHeight() {
-      const applyFix = () => {
-        const section = this.closest('section');
-        if (!section) return;
-        let node = this.parentElement;
-        while (node && node !== section) {
-          node.style.setProperty('height', '100%', 'important');
-          node = node.parentElement;
+    // 地図専用セクションの高さはスクロール位置に依存させない。
+    // Wixの固定グリッド行も画面に合わせ、初期描画後のスタイル更新にも対応。
+    _fitSection() {
+      const section = this.closest('section');
+      if (!section) return;
+      const wrappers = [];
+      for (let el = this.parentElement; el && el !== section; el = el.parentElement) {
+        wrappers.push(el);
+      }
+      const height = CSS.supports('height','100dvh') ? '100dvh' : '100vh';
+      const set = (el, key, value) => {
+        if (el.style.getPropertyValue(key) !== value || el.style.getPropertyPriority(key) !== 'important') {
+          el.style.setProperty(key, value, 'important');
         }
-        const top = section.getBoundingClientRect().top;
-        const available = Math.max(window.innerHeight - top, 300);
-        section.style.setProperty('height', available + 'px', 'important');
-        if (this._map) this._map.resize();
       };
-      applyFix();
-      setTimeout(applyFix, 300);
-      setTimeout(applyFix, 1200);
-      window.addEventListener('resize', applyFix);
+      const apply = () => {
+        set(section, 'height', height);
+        set(section, 'min-height', '320px');
+        for (const el of [section, ...wrappers]) {
+          set(el, 'width', '100%');
+          set(el, 'max-width', 'none');
+          set(el, 'margin-left', '0px');
+          set(el, 'margin-right', '0px');
+        }
+        for (const el of wrappers) {
+          set(el, 'min-height', '0px');
+          set(el, 'height', '100%');
+          set(el, 'grid-template-rows', 'minmax(0px, 1fr)');
+        }
+        set(this, 'height', '100%');
+        set(this, 'min-height', '0px');
+      };
+      apply();
+      this._layoutObserver = new MutationObserver(apply);
+      for (const el of [section, ...wrappers]) {
+        this._layoutObserver.observe(el, {attributes:true, attributeFilter:['style']});
+      }
     }
 
     attributeChangedCallback(name, oldVal, newVal) {
@@ -589,7 +577,7 @@
       if (!shops.length) return;
       const bounds = new window.maplibregl.LngLatBounds();
       shops.forEach(s => bounds.extend([s.lng,s.lat]));
-      this._map.fitBounds(bounds, {padding:{top:175,bottom:45,left:40,right:40},duration:immediate?0:750,maxZoom:15});
+      this._map.fitBounds(bounds, {padding:{top:Math.min(175,this.clientHeight*0.46),bottom:40,left:36,right:36},duration:immediate?0:750,maxZoom:15});
     }
 
     // ---- UI: Genre chips ----
